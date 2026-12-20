@@ -1,4 +1,4 @@
-name: Build VersionSpoof v2
+name: Build VersionSpoof v3 (No Fishhook + File Log)
 
 on:
   push:
@@ -8,144 +8,61 @@ jobs:
   build:
     runs-on: macos-latest
     steps:
-      - name: Download fishhook and Compile v2 dylib
+      - name: Create and Compile v3 dylib
         run: |
-          curl -fsSL https://raw.githubusercontent.com/facebook/fishhook/main/fishhook.h -o fishhook.h
-          curl -fsSL https://raw.githubusercontent.com/facebook/fishhook/main/fishhook.c -o fishhook.c
-
           cat << 'EOF' > VersionSpoof.m
           #import <Foundation/Foundation.h>
           #import <UIKit/UIKit.h>
-          #import <CoreFoundation/CoreFoundation.h>
           #import <objc/runtime.h>
-          #import <sys/sysctl.h>
-          #import <sys/utsname.h>
-          #import <mach-o/dyld.h>
-          #import <dlfcn.h>
-          #import <string.h>
-          #import <stdbool.h>
-          #import "fishhook.h"
+          #import <os/lock.h>
+          #import <stdio.h>
+          #import <time.h>
 
           static NSString * const kSpoofVersion = @"27.1";
           static NSString * const kSpoofBuild   = @"24A94232";
-          static const char * const kSpoofVerC  = "27.1";
-          static const char * const kSpoofBldC  = "24A94232";
-          static const char * const kSpoofDarC  = "26.1.0";
           static const NSInteger kSpoofMajor    = 27;
           static const NSInteger kSpoofMinor    = 1;
           static const NSInteger kSpoofPatch    = 0;
 
-          typedef struct {
-              uint32_t platform;
-              uint32_t version;
-          } spoof_build_version_t;
+          static char gLogPath[1024] = {0};
+          static os_unfair_lock gLogLock = OS_UNFAIR_LOCK_INIT;
+          static int gLogCount = 0;
 
-          static int (*orig_sysctlbyname)(const char *, void *, size_t *, void *, size_t) = sysctlbyname;
-          static int (*orig_sysctl)(int *, u_int, void *, size_t *, void *, size_t) = sysctl;
-          static int (*orig_uname)(struct utsname *) = uname;
-          static void *(*orig_dlsym)(void *, const char *) = dlsym;
-          static bool (*orig_avail_check)(uint32_t, spoof_build_version_t *) = NULL;
-          static CFDictionaryRef (*orig_cfCopySysVer)(void) = NULL;
-          static CFTypeRef (*orig_MGCopyAnswer)(CFStringRef) = NULL;
-
-          static int write_cstr(const char *str, void *oldp, size_t *oldlenp) {
-              size_t len = strlen(str) + 1;
-              if (!oldlenp) return 0;
-              if (!oldp) {
-                  *oldlenp = len;
-                  return 0;
-              }
-              if (*oldlenp == 0) {
-                  *oldlenp = len;
-                  return -1;
-              }
-              size_t copyLen = (*oldlenp < len) ? (*oldlenp - 1) : (len - 1);
-              memcpy(oldp, str, copyLen);
-              ((char *)oldp)[copyLen] = '\0';
-              *oldlenp = copyLen + 1;
-              return 0;
-          }
-
-          static int spoof_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
-              if (name && !newp) {
-                  if (strcmp(name, "kern.osproductversion") == 0) return write_cstr(kSpoofVerC, oldp, oldlenp);
-                  if (strcmp(name, "kern.osversion") == 0)        return write_cstr(kSpoofBldC, oldp, oldlenp);
-                  if (strcmp(name, "kern.osrelease") == 0)        return write_cstr(kSpoofDarC, oldp, oldlenp);
-              }
-              return orig_sysctlbyname(name, oldp, oldlenp, newp, newlen);
-          }
-
-          static int spoof_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
-              if (name && namelen == 2 && name[0] == CTL_KERN && !newp) {
-                  if (name[1] == KERN_OSRELEASE) return write_cstr(kSpoofDarC, oldp, oldlenp);
-                  if (name[1] == KERN_OSVERSION) return write_cstr(kSpoofBldC, oldp, oldlenp);
-              }
-              return orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen);
-          }
-
-          static int spoof_uname(struct utsname *u) {
-              int ret = orig_uname(u);
-              if (ret == 0 && u) {
-                  strlcpy(u->release, kSpoofDarC, sizeof(u->release));
-              }
-              return ret;
-          }
-
-          static bool spoof_avail_check(uint32_t count, spoof_build_version_t *versions) {
-              if (count > 0 && versions) {
-                  uint32_t spoofEncoded = ((uint32_t)kSpoofMajor << 16) | ((uint32_t)kSpoofMinor << 8) | (uint32_t)kSpoofPatch;
-                  for (uint32_t i = 0; i < count; i++) {
-                      if (versions[i].platform == 2 || versions[i].platform == 7) {
-                          return versions[i].version <= spoofEncoded;
-                      }
+          static void vs_log(const char *msg) {
+              if (!msg || gLogPath[0] == '\0') return;
+              os_unfair_lock_lock(&gLogLock);
+              if (gLogCount < 200) {
+                  FILE *fp = fopen(gLogPath, "a");
+                  if (fp) {
+                      fprintf(fp, "[%ld] %s\n", (long)time(NULL), msg);
+                      fclose(fp);
+                      gLogCount++;
                   }
               }
-              return orig_avail_check ? orig_avail_check(count, versions) : true;
-          }
-
-          static CFDictionaryRef spoof_cfCopySysVer(void) {
-              if (!orig_cfCopySysVer) return NULL;
-              CFDictionaryRef orig = orig_cfCopySysVer();
-              if (!orig) return NULL;
-              CFMutableDictionaryRef mut = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, orig);
-              CFRelease(orig);
-              if (!mut) return NULL;
-              CFDictionarySetValue(mut, CFSTR("ProductVersion"), CFSTR("27.1"));
-              CFDictionarySetValue(mut, CFSTR("ProductBuildVersion"), CFSTR("24A94232"));
-              return mut;
-          }
-
-          static CFTypeRef spoof_MGCopyAnswer(CFStringRef prop) {
-              if (prop) {
-                  if (CFEqual(prop, CFSTR("ProductVersion"))) return CFRetain(CFSTR("27.1"));
-                  if (CFEqual(prop, CFSTR("BuildVersion")))   return CFRetain(CFSTR("24A94232"));
-              }
-              return orig_MGCopyAnswer ? orig_MGCopyAnswer(prop) : NULL;
-          }
-
-          static void *spoof_dlsym(void *handle, const char *symbol) {
-              if (symbol) {
-                  if (strcmp(symbol, "_availability_version_check") == 0)    return (void *)spoof_avail_check;
-                  if (strcmp(symbol, "_CFCopySystemVersionDictionary") == 0) return (void *)spoof_cfCopySysVer;
-                  if (strcmp(symbol, "MGCopyAnswer") == 0)                   return (void *)spoof_MGCopyAnswer;
-              }
-              return orig_dlsym(handle, symbol);
+              os_unfair_lock_unlock(&gLogLock);
           }
 
           static NSString *spoof_systemVersion(id self, SEL _cmd) {
+              vs_log("[HOOK] UIDevice.systemVersion -> 27.1");
               return kSpoofVersion;
           }
 
           static NSOperatingSystemVersion spoof_osVersion(id self, SEL _cmd) {
+              vs_log("[HOOK] NSProcessInfo.operatingSystemVersion -> 27.1.0");
               NSOperatingSystemVersion ver = { kSpoofMajor, kSpoofMinor, kSpoofPatch };
               return ver;
           }
 
           static NSString *spoof_osVersionString(id self, SEL _cmd) {
+              vs_log("[HOOK] NSProcessInfo.operatingSystemVersionString -> 27.1");
               return [NSString stringWithFormat:@"Version %@ (Build %@)", kSpoofVersion, kSpoofBuild];
           }
 
           static BOOL spoof_isOSAtLeast(id self, SEL _cmd, NSOperatingSystemVersion version) {
+              char buf[160];
+              snprintf(buf, sizeof(buf), "[HOOK] isOperatingSystemAtLeastVersion(%ld.%ld.%ld)",
+                       (long)version.majorVersion, (long)version.minorVersion, (long)version.patchVersion);
+              vs_log(buf);
               if (version.majorVersion < kSpoofMajor) return YES;
               if (version.majorVersion > kSpoofMajor) return NO;
               if (version.minorVersion < kSpoofMinor) return YES;
@@ -156,8 +73,10 @@ jobs:
           static id (*orig_dictWithFile)(id, SEL, NSString *);
           static id spoof_dictWithFile(id self, SEL _cmd, NSString *path) {
               id result = orig_dictWithFile(self, _cmd, path);
-              if ([path isEqualToString:@"/System/Library/CoreServices/SystemVersion.plist"] &&
+              if ([path isKindOfClass:[NSString class]] &&
+                  [path isEqualToString:@"/System/Library/CoreServices/SystemVersion.plist"] &&
                   [result isKindOfClass:[NSDictionary class]]) {
+                  vs_log("[HOOK] dictionaryWithContentsOfFile: SystemVersion.plist");
                   NSMutableDictionary *mut = [result mutableCopy];
                   mut[@"ProductVersion"] = kSpoofVersion;
                   mut[@"ProductBuildVersion"] = kSpoofBuild;
@@ -169,8 +88,10 @@ jobs:
           static id (*orig_dictWithURL)(id, SEL, NSURL *, NSError **);
           static id spoof_dictWithURL(id self, SEL _cmd, NSURL *url, NSError **error) {
               id result = orig_dictWithURL(self, _cmd, url, error);
-              if ([url.path isEqualToString:@"/System/Library/CoreServices/SystemVersion.plist"] &&
+              if ([url isKindOfClass:[NSURL class]] &&
+                  [url.path isEqualToString:@"/System/Library/CoreServices/SystemVersion.plist"] &&
                   [result isKindOfClass:[NSDictionary class]]) {
+                  vs_log("[HOOK] dictionaryWithContentsOfURL: SystemVersion.plist");
                   NSMutableDictionary *mut = [result mutableCopy];
                   mut[@"ProductVersion"] = kSpoofVersion;
                   mut[@"ProductBuildVersion"] = kSpoofBuild;
@@ -179,63 +100,28 @@ jobs:
               return result;
           }
 
-          static void onImageAdded(const struct mach_header *mh, intptr_t slide) {
-              Dl_info info;
-              if (!dladdr(mh, &info) || !info.dli_fname) return;
-              if (!strstr(info.dli_fname, ".app/") || strstr(info.dli_fname, "VersionSpoof")) return;
-
-              struct rebinding rebindings[] = {
-                  {"sysctlbyname", (void *)spoof_sysctlbyname, NULL},
-                  {"sysctl", (void *)spoof_sysctl, NULL},
-                  {"uname", (void *)spoof_uname, NULL},
-                  {"dlsym", (void *)spoof_dlsym, NULL},
-                  {"_availability_version_check", (void *)spoof_avail_check, NULL},
-                  {"_CFCopySystemVersionDictionary", (void *)spoof_cfCopySysVer, NULL},
-                  {"MGCopyAnswer", (void *)spoof_MGCopyAnswer, NULL},
-              };
-              rebind_symbols_image((void *)mh, slide, rebindings, sizeof(rebindings) / sizeof(rebindings[0]));
-          }
-
-          static void showSpoofBanner(void) {
-              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                  @try {
-                      UIWindow *win = nil;
-                      for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-                          if ([scene isKindOfClass:[UIWindowScene class]]) {
-                              UIWindowScene *ws = (UIWindowScene *)scene;
-                              for (UIWindow *w in ws.windows) {
-                                  if (w.isKeyWindow) { win = w; break; }
-                              }
-                              if (!win && ws.windows.count > 0) win = ws.windows.firstObject;
-                              if (win) break;
-                          }
-                      }
-                      if (!win) return;
-                      UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(24, 58, win.bounds.size.width - 48, 28)];
-                      label.text = @"VersionSpoof v2 已生效 (iOS 27.1)";
-                      label.textColor = [UIColor whiteColor];
-                      label.backgroundColor = [UIColor colorWithRed:0.1 green:0.65 blue:0.3 alpha:0.92];
-                      label.font = [UIFont boldSystemFontOfSize:12];
-                      label.textAlignment = NSTextAlignmentCenter;
-                      label.layer.cornerRadius = 14;
-                      label.layer.masksToBounds = YES;
-                      label.userInteractionEnabled = NO;
-                      [win addSubview:label];
-                      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                          [label removeFromSuperview];
-                      });
-                  } @catch (NSException *e) {}
-              });
-          }
-
           __attribute__((constructor))
           static void initVersionSpoof(void) {
               @autoreleasepool {
-                  orig_avail_check  = (bool (*)(uint32_t, spoof_build_version_t *))orig_dlsym(RTLD_DEFAULT, "_availability_version_check");
-                  orig_cfCopySysVer = (CFDictionaryRef (*)(void))orig_dlsym(RTLD_DEFAULT, "_CFCopySystemVersionDictionary");
-                  orig_MGCopyAnswer = (CFTypeRef (*)(CFStringRef))orig_dlsym(RTLD_DEFAULT, "MGCopyAnswer");
+                  NSArray<NSString *> *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+                  NSString *docs = dirs.firstObject;
+                  if (docs.length > 0) {
+                      [[NSFileManager defaultManager] createDirectoryAtPath:docs
+                                                withIntermediateDirectories:YES
+                                                                 attributes:nil
+                                                                      error:nil];
+                      NSString *logFile = [docs stringByAppendingPathComponent:@"VersionSpoof_log.txt"];
+                      strlcpy(gLogPath, logFile.UTF8String, sizeof(gLogPath));
+                  }
 
-                  _dyld_register_func_for_add_image(onImageAdded);
+                  vs_log("==== VersionSpoof v3 (no-fishhook) INIT ====");
+
+                  NSString *beforeVer = [NSProcessInfo processInfo].operatingSystemVersionString;
+                  if (beforeVer) {
+                      char buf[256];
+                      snprintf(buf, sizeof(buf), "[BEFORE] Real OS: %s", beforeVer.UTF8String);
+                      vs_log(buf);
+                  }
 
                   Method m1 = class_getInstanceMethod([UIDevice class], @selector(systemVersion));
                   if (m1) method_setImplementation(m1, (IMP)spoof_systemVersion);
@@ -243,8 +129,10 @@ jobs:
                   Class procCls = [NSProcessInfo class];
                   Method m2 = class_getInstanceMethod(procCls, @selector(operatingSystemVersion));
                   if (m2) method_setImplementation(m2, (IMP)spoof_osVersion);
+
                   Method m3 = class_getInstanceMethod(procCls, @selector(operatingSystemVersionString));
                   if (m3) method_setImplementation(m3, (IMP)spoof_osVersionString);
+
                   Method m4 = class_getInstanceMethod(procCls, @selector(isOperatingSystemAtLeastVersion:));
                   if (m4) method_setImplementation(m4, (IMP)spoof_isOSAtLeast);
 
@@ -253,18 +141,28 @@ jobs:
                       orig_dictWithFile = (id (*)(id, SEL, NSString *))method_getImplementation(m5);
                       method_setImplementation(m5, (IMP)spoof_dictWithFile);
                   }
+
                   Method m6 = class_getClassMethod([NSDictionary class], @selector(dictionaryWithContentsOfURL:error:));
                   if (m6) {
                       orig_dictWithURL = (id (*)(id, SEL, NSURL *, NSError **))method_getImplementation(m6);
                       method_setImplementation(m6, (IMP)spoof_dictWithURL);
                   }
 
-                  showSpoofBanner();
+                  char statusBuf[128];
+                  snprintf(statusBuf, sizeof(statusBuf), "[HOOKS] m1=%d m2=%d m3=%d m4=%d m5=%d m6=%d",
+                           m1 != NULL, m2 != NULL, m3 != NULL, m4 != NULL, m5 != NULL, m6 != NULL);
+                  vs_log(statusBuf);
+
+                  NSString *afterVer = [NSProcessInfo processInfo].operatingSystemVersionString;
+                  if (afterVer) {
+                      char buf[256];
+                      snprintf(buf, sizeof(buf), "[AFTER] Spoofed OS: %s", afterVer.UTF8String);
+                      vs_log(buf);
+                  }
               }
           }
           EOF
 
-          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -c fishhook.c -o fishhook.o
           xcrun -sdk iphoneos clang \
             -arch arm64 \
             -miphoneos-version-min=15.0 \
@@ -272,9 +170,8 @@ jobs:
             -fobjc-arc \
             -framework Foundation \
             -framework UIKit \
-            -framework CoreFoundation \
-            -install_name @rpath/VersionSpoof.dylib \
-            fishhook.o VersionSpoof.m \
+            -install_name @executable_path/VersionSpoof.dylib \
+            VersionSpoof.m \
             -o VersionSpoof.dylib
 
           file VersionSpoof.dylib
@@ -282,5 +179,5 @@ jobs:
       - name: Upload dylib
         uses: actions/upload-artifact@v4
         with:
-          name: VersionSpoof-v2-dylib
+          name: VersionSpoof-v3-dylib
           path: VersionSpoof.dylib
