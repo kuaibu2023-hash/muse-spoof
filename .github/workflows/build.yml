@@ -1,4 +1,4 @@
-name: Build VersionSpoof v5
+name: Build VersionSpoof v6
 
 on:
   push:
@@ -8,7 +8,7 @@ jobs:
   build:
     runs-on: macos-latest
     steps:
-      - name: Create and Compile v5 dylib
+      - name: Create and Compile v6 dylib
         run: |
           cat << 'EOF' > VersionSpoof.m
           #import <Foundation/Foundation.h>
@@ -16,11 +16,13 @@ jobs:
           #import <objc/runtime.h>
           #import <os/lock.h>
           #import <stdio.h>
+          #import <stdlib.h>
           #import <string.h>
           #import <errno.h>
           #import <time.h>
           #import <signal.h>
           #import <execinfo.h>
+          #import <unistd.h>
           #import <dlfcn.h>
           #import <mach/mach.h>
           #import <mach-o/dyld.h>
@@ -53,16 +55,21 @@ jobs:
               os_unfair_lock_unlock(&gLogLock);
           }
 
-          /* ---------- crash capture ---------- */
-          static void vs_crash_handler(int sig) {
-              char buf[64];
-              snprintf(buf, sizeof(buf), "[CRASH] signal %d", sig);
-              gLogCount = 0;
-              vs_log(buf);
+          static void vs_log_backtrace(const char *tag) {
+              /* allow the stack to be written even if the log is full */
+              if (gLogCount >= 560) gLogCount = 560;
+              vs_log(tag);
               void *frames[40];
               int n = backtrace(frames, 40);
               char **syms = backtrace_symbols(frames, n);
               for (int i = 0; i < n; i++) vs_log(syms ? syms[i] : "?");
+          }
+
+          /* ---------- crash capture ---------- */
+          static void vs_crash_handler(int sig) {
+              char buf[64];
+              snprintf(buf, sizeof(buf), "[CRASH] signal %d", sig);
+              vs_log_backtrace(buf);
               signal(sig, SIG_DFL);
               raise(sig);
           }
@@ -130,8 +137,11 @@ jobs:
                   vs_log(nb);
                   const char *val = NULL;
                   if (strcmp(name, "kern.osproductversion") == 0) val = "27.3";
+                  else if (strcmp(name, "kern.iossupportversion") == 0) val = "27.3";
                   else if (strcmp(name, "kern.osversion") == 0) val = "24A94232";
                   if (val) {
+                      snprintf(nb, sizeof(nb), "[HOOK] sysctlbyname(%s) -> %s", name, val);
+                      vs_log(nb);
                       size_t need = strlen(val) + 1;
                       if (!oldp) { if (oldlenp) *oldlenp = need; return 0; }
                       if (!oldlenp || *oldlenp < need) { if (oldlenp) *oldlenp = need; errno = ENOMEM; return -1; }
@@ -143,9 +153,27 @@ jobs:
               return orig_sysctlbyname(name, oldp, oldlenp, newp, newlen);
           }
 
+          static void (*orig_exit)(int);
+          static void spoof_exit(int code) {
+              char b[64]; snprintf(b, sizeof(b), "[EXIT] exit(%d)", code);
+              vs_log_backtrace(b);
+              orig_exit(code);
+          }
+          static void (*orig__exit)(int);
+          static void spoof__exit(int code) {
+              char b[64]; snprintf(b, sizeof(b), "[EXIT] _exit(%d)", code);
+              vs_log_backtrace(b);
+              orig__exit(code);
+          }
+          static void (*orig_abort)(void);
+          static void spoof_abort(void) {
+              vs_log_backtrace("[EXIT] abort()");
+              orig_abort();
+          }
+
           /* ---------- minimal rebinder ---------- */
           typedef struct { const char *name; void *replacement; } vs_rebinding;
-          static vs_rebinding gRebinds[2];
+          static vs_rebinding gRebinds[8];
           static int gRebindCount = 0;
 
           static void vs_patch_section(intptr_t slide, const struct section_64 *sect, const char *segname,
@@ -231,7 +259,7 @@ jobs:
                       [[NSFileManager defaultManager] createDirectoryAtPath:docs withIntermediateDirectories:YES attributes:nil error:nil];
                       strlcpy(gLogPath, [docs stringByAppendingPathComponent:@"VersionSpoof_log.txt"].UTF8String, sizeof(gLogPath));
                   }
-                  vs_log("==== VersionSpoof v5 INIT (27.3) ====");
+                  vs_log("==== VersionSpoof v6 INIT (27.3) ====");
 
                   NSSetUncaughtExceptionHandler(vs_exc_handler);
                   signal(SIGSEGV, vs_crash_handler);
@@ -256,12 +284,20 @@ jobs:
                   }
                   vs_log("ObjC hooks installed");
 
-                  orig_avc = dlsym(RTLD_DEFAULT, "_availability_version_check");
+                  orig_avc          = dlsym(RTLD_DEFAULT, "_availability_version_check");
                   orig_sysctlbyname = dlsym(RTLD_DEFAULT, "sysctlbyname");
+                  orig_exit         = dlsym(RTLD_DEFAULT, "exit");
+                  orig__exit        = dlsym(RTLD_DEFAULT, "_exit");
+                  orig_abort        = dlsym(RTLD_DEFAULT, "abort");
+
                   gRebinds[0] = (vs_rebinding){ "_availability_version_check", (void *)spoof_avc };
                   gRebinds[1] = (vs_rebinding){ "sysctlbyname", (void *)spoof_sysctlbyname };
-                  gRebindCount = 2;
-                  if (orig_avc && orig_sysctlbyname) {
+                  gRebinds[2] = (vs_rebinding){ "exit",  (void *)spoof_exit };
+                  gRebinds[3] = (vs_rebinding){ "_exit", (void *)spoof__exit };
+                  gRebinds[4] = (vs_rebinding){ "abort", (void *)spoof_abort };
+                  gRebindCount = 5;
+
+                  if (orig_avc && orig_sysctlbyname && orig_exit && orig__exit && orig_abort) {
                       _dyld_register_func_for_add_image(vs_add_image);
                       vs_log("C rebinder registered");
                   } else {
@@ -285,5 +321,5 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: VersionSpoof-v5
+          name: VersionSpoof-v6
           path: VersionSpoof.dylib
