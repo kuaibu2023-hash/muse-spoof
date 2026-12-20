@@ -1,12 +1,14 @@
-name: Build VersionSpoof v4
+name: Build VersionSpoof v5
+
 on:
   push:
   workflow_dispatch:
+
 jobs:
   build:
     runs-on: macos-latest
     steps:
-      - name: Create and Compile v4 dylib
+      - name: Create and Compile v5 dylib
         run: |
           cat << 'EOF' > VersionSpoof.m
           #import <Foundation/Foundation.h>
@@ -15,7 +17,10 @@ jobs:
           #import <os/lock.h>
           #import <stdio.h>
           #import <string.h>
+          #import <errno.h>
           #import <time.h>
+          #import <signal.h>
+          #import <execinfo.h>
           #import <dlfcn.h>
           #import <mach/mach.h>
           #import <mach-o/dyld.h>
@@ -23,16 +28,17 @@ jobs:
           #import <mach-o/nlist.h>
           #import <mach-o/getsect.h>
           #import <sys/sysctl.h>
-          #import <signal.h>
-          #import <execinfo.h>
+
           static NSString * const kSpoofVersion = @"27.3";
           static NSString * const kSpoofBuild   = @"24A94232";
           #define SPOOF_MAJOR 27
           #define SPOOF_MINOR 3
           #define SPOOF_PATCH 0
+
           static char gLogPath[1024] = {0};
           static os_unfair_lock gLogLock = OS_UNFAIR_LOCK_INIT;
           static int gLogCount = 0;
+
           static void vs_log(const char *msg) {
               if (!msg || gLogPath[0] == '\0') return;
               os_unfair_lock_lock(&gLogLock);
@@ -46,6 +52,28 @@ jobs:
               }
               os_unfair_lock_unlock(&gLogLock);
           }
+
+          /* ---------- crash capture ---------- */
+          static void vs_crash_handler(int sig) {
+              char buf[64];
+              snprintf(buf, sizeof(buf), "[CRASH] signal %d", sig);
+              gLogCount = 0;
+              vs_log(buf);
+              void *frames[40];
+              int n = backtrace(frames, 40);
+              char **syms = backtrace_symbols(frames, n);
+              for (int i = 0; i < n; i++) vs_log(syms ? syms[i] : "?");
+              signal(sig, SIG_DFL);
+              raise(sig);
+          }
+
+          static void vs_exc_handler(NSException *e) {
+              vs_log("[EXCEPTION]");
+              vs_log(e.name.UTF8String ?: "");
+              vs_log(e.reason.UTF8String ?: "");
+              for (NSString *s in e.callStackSymbols) vs_log(s.UTF8String);
+          }
+
           /* ---------- ObjC hooks ---------- */
           static NSString *spoof_systemVersion(id self, SEL _cmd) {
               vs_log("[HOOK] UIDevice.systemVersion");
@@ -67,6 +95,7 @@ jobs:
               vs_log(buf);
               return YES;
           }
+
           static id (*orig_dictWithFile)(id, SEL, NSString *);
           static id spoof_dictWithFile(id self, SEL _cmd, NSString *path) {
               id result = orig_dictWithFile(self, _cmd, path);
@@ -81,8 +110,10 @@ jobs:
               }
               return result;
           }
+
           /* ---------- C hooks ---------- */
           typedef struct { uint32_t platform; uint32_t version; } vs_build_version_t;
+
           static bool (*orig_avc)(uint32_t, vs_build_version_t *);
           static bool spoof_avc(uint32_t count, vs_build_version_t *versions) {
               char buf[128];
@@ -90,17 +121,17 @@ jobs:
               vs_log(buf);
               return true;
           }
+
           static int (*orig_sysctlbyname)(const char *, void *, size_t *, void *, size_t);
           static int spoof_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
-              if (name) { char b[160]; snprintf(b, sizeof(b), "[SYSCTL] %s", name); vs_log(b); }
               if (name) {
+                  char nb[200];
+                  snprintf(nb, sizeof(nb), "[SYSCTL] %s", name);
+                  vs_log(nb);
                   const char *val = NULL;
                   if (strcmp(name, "kern.osproductversion") == 0) val = "27.3";
                   else if (strcmp(name, "kern.osversion") == 0) val = "24A94232";
                   if (val) {
-                      char buf[128];
-                      snprintf(buf, sizeof(buf), "[HOOK] sysctlbyname(%s) -> %s", name, val);
-                      vs_log(buf);
                       size_t need = strlen(val) + 1;
                       if (!oldp) { if (oldlenp) *oldlenp = need; return 0; }
                       if (!oldlenp || *oldlenp < need) { if (oldlenp) *oldlenp = need; errno = ENOMEM; return -1; }
@@ -111,12 +142,13 @@ jobs:
               }
               return orig_sysctlbyname(name, oldp, oldlenp, newp, newlen);
           }
-          /* ---------- minimal rebinder (symbol pointer sections only) ---------- */
+
+          /* ---------- minimal rebinder ---------- */
           typedef struct { const char *name; void *replacement; } vs_rebinding;
           static vs_rebinding gRebinds[2];
           static int gRebindCount = 0;
-          static void vs_patch_section(const struct mach_header_64 *hdr, intptr_t slide,
-                                       const struct section_64 *sect, const char *segname,
+
+          static void vs_patch_section(intptr_t slide, const struct section_64 *sect, const char *segname,
                                        struct nlist_64 *symtab, char *strtab, uint32_t *indirect) {
               uint32_t type = sect->flags & SECTION_TYPE;
               if (type != S_LAZY_SYMBOL_POINTERS && type != S_NON_LAZY_SYMBOL_POINTERS) return;
@@ -148,12 +180,14 @@ jobs:
                   }
               }
           }
+
           static void vs_add_image(const struct mach_header *mh, intptr_t slide) {
               if (!mh || mh->magic != MH_MAGIC_64) return;
               Dl_info info;
               if (!dladdr(mh, &info) || !info.dli_fname) return;
               if (!strstr(info.dli_fname, ".app/")) return;
               if (strstr(info.dli_fname, "VersionSpoof")) return;
+
               const struct mach_header_64 *hdr = (const struct mach_header_64 *)mh;
               const struct load_command *lc = (const struct load_command *)(hdr + 1);
               const struct segment_command_64 *linkedit = NULL;
@@ -168,10 +202,12 @@ jobs:
                   lc = (const struct load_command *)((uintptr_t)lc + lc->cmdsize);
               }
               if (!linkedit || !symtabCmd || !dysymCmd) return;
+
               uintptr_t base = (uintptr_t)slide + linkedit->vmaddr - linkedit->fileoff;
               struct nlist_64 *symtab = (struct nlist_64 *)(base + symtabCmd->symoff);
               char *strtab = (char *)(base + symtabCmd->stroff);
               uint32_t *indirect = (uint32_t *)(base + dysymCmd->indirectsymoff);
+
               lc = (const struct load_command *)(hdr + 1);
               for (uint32_t i = 0; i < hdr->ncmds; i++) {
                   if (lc->cmd == LC_SEGMENT_64) {
@@ -179,29 +215,13 @@ jobs:
                       if (strcmp(seg->segname, "__DATA") == 0 || strcmp(seg->segname, "__DATA_CONST") == 0) {
                           const struct section_64 *sect = (const struct section_64 *)((uintptr_t)seg + sizeof(*seg));
                           for (uint32_t j = 0; j < seg->nsects; j++)
-                              vs_patch_section(hdr, slide, &sect[j], seg->segname, symtab, strtab, indirect);
+                              vs_patch_section(slide, &sect[j], seg->segname, symtab, strtab, indirect);
                       }
                   }
                   lc = (const struct load_command *)((uintptr_t)lc + lc->cmdsize);
               }
           }
-          static void vs_crash_handler(int sig) {
-              char buf[64];
-              snprintf(buf, sizeof(buf), "[CRASH] signal %d", sig);
-              vs_log(buf);
-              void *frames[40];
-              int n = backtrace(frames, 40);
-              char **syms = backtrace_symbols(frames, n);
-              for (int i = 0; i < n; i++) vs_log(syms[i]);
-              signal(sig, SIG_DFL);
-              raise(sig);
-          }
-          static void vs_exc_handler(NSException *e) {
-              vs_log("[EXCEPTION]");
-              vs_log(e.name.UTF8String);
-              vs_log(e.reason.UTF8String ?: "");
-              for (NSString *s in e.callStackSymbols) vs_log(s.UTF8String);
-          }
+
           __attribute__((constructor))
           static void initVersionSpoof(void) {
               @autoreleasepool {
@@ -211,13 +231,15 @@ jobs:
                       [[NSFileManager defaultManager] createDirectoryAtPath:docs withIntermediateDirectories:YES attributes:nil error:nil];
                       strlcpy(gLogPath, [docs stringByAppendingPathComponent:@"VersionSpoof_log.txt"].UTF8String, sizeof(gLogPath));
                   }
-                  vs_log("==== VersionSpoof v4 INIT (27.3) ====");
+                  vs_log("==== VersionSpoof v5 INIT (27.3) ====");
+
                   NSSetUncaughtExceptionHandler(vs_exc_handler);
                   signal(SIGSEGV, vs_crash_handler);
                   signal(SIGABRT, vs_crash_handler);
                   signal(SIGBUS,  vs_crash_handler);
                   signal(SIGILL,  vs_crash_handler);
                   signal(SIGTRAP, vs_crash_handler);
+
                   Method m1 = class_getInstanceMethod([UIDevice class], @selector(systemVersion));
                   if (m1) method_setImplementation(m1, (IMP)spoof_systemVersion);
                   Class pc = [NSProcessInfo class];
@@ -233,6 +255,7 @@ jobs:
                       method_setImplementation(m5, (IMP)spoof_dictWithFile);
                   }
                   vs_log("ObjC hooks installed");
+
                   orig_avc = dlsym(RTLD_DEFAULT, "_availability_version_check");
                   orig_sysctlbyname = dlsym(RTLD_DEFAULT, "sysctlbyname");
                   gRebinds[0] = (vs_rebinding){ "_availability_version_check", (void *)spoof_avc };
@@ -247,6 +270,7 @@ jobs:
               }
           }
           EOF
+
           xcrun -sdk iphoneos clang \
             -arch arm64 \
             -miphoneos-version-min=15.0 \
@@ -257,8 +281,9 @@ jobs:
             -install_name @executable_path/VersionSpoof.dylib \
             VersionSpoof.m \
             -o VersionSpoof.dylib
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: VersionSpoof-v4
+          name: VersionSpoof-v5
           path: VersionSpoof.dylib
