@@ -1,14 +1,12 @@
-name: Build VersionSpoof v3 (No Fishhook + File Log)
-
+name: Build VersionSpoof v4
 on:
   push:
   workflow_dispatch:
-
 jobs:
   build:
     runs-on: macos-latest
     steps:
-      - name: Create and Compile v3 dylib
+      - name: Create and Compile v4 dylib
         run: |
           cat << 'EOF' > VersionSpoof.m
           #import <Foundation/Foundation.h>
@@ -16,22 +14,27 @@ jobs:
           #import <objc/runtime.h>
           #import <os/lock.h>
           #import <stdio.h>
+          #import <string.h>
           #import <time.h>
-
-          static NSString * const kSpoofVersion = @"27.1";
+          #import <dlfcn.h>
+          #import <mach/mach.h>
+          #import <mach-o/dyld.h>
+          #import <mach-o/loader.h>
+          #import <mach-o/nlist.h>
+          #import <mach-o/getsect.h>
+          #import <sys/sysctl.h>
+          static NSString * const kSpoofVersion = @"27.3";
           static NSString * const kSpoofBuild   = @"24A94232";
-          static const NSInteger kSpoofMajor    = 27;
-          static const NSInteger kSpoofMinor    = 1;
-          static const NSInteger kSpoofPatch    = 0;
-
+          #define SPOOF_MAJOR 27
+          #define SPOOF_MINOR 3
+          #define SPOOF_PATCH 0
           static char gLogPath[1024] = {0};
           static os_unfair_lock gLogLock = OS_UNFAIR_LOCK_INIT;
           static int gLogCount = 0;
-
           static void vs_log(const char *msg) {
               if (!msg || gLogPath[0] == '\0') return;
               os_unfair_lock_lock(&gLogLock);
-              if (gLogCount < 200) {
+              if (gLogCount < 300) {
                   FILE *fp = fopen(gLogPath, "a");
                   if (fp) {
                       fprintf(fp, "[%ld] %s\n", (long)time(NULL), msg);
@@ -41,35 +44,27 @@ jobs:
               }
               os_unfair_lock_unlock(&gLogLock);
           }
-
+          /* ---------- ObjC hooks ---------- */
           static NSString *spoof_systemVersion(id self, SEL _cmd) {
-              vs_log("[HOOK] UIDevice.systemVersion -> 27.1");
+              vs_log("[HOOK] UIDevice.systemVersion");
               return kSpoofVersion;
           }
-
           static NSOperatingSystemVersion spoof_osVersion(id self, SEL _cmd) {
-              vs_log("[HOOK] NSProcessInfo.operatingSystemVersion -> 27.1.0");
-              NSOperatingSystemVersion ver = { kSpoofMajor, kSpoofMinor, kSpoofPatch };
-              return ver;
+              vs_log("[HOOK] NSProcessInfo.operatingSystemVersion");
+              NSOperatingSystemVersion v = { SPOOF_MAJOR, SPOOF_MINOR, SPOOF_PATCH };
+              return v;
           }
-
           static NSString *spoof_osVersionString(id self, SEL _cmd) {
-              vs_log("[HOOK] NSProcessInfo.operatingSystemVersionString -> 27.1");
+              vs_log("[HOOK] NSProcessInfo.operatingSystemVersionString");
               return [NSString stringWithFormat:@"Version %@ (Build %@)", kSpoofVersion, kSpoofBuild];
           }
-
           static BOOL spoof_isOSAtLeast(id self, SEL _cmd, NSOperatingSystemVersion version) {
               char buf[160];
-              snprintf(buf, sizeof(buf), "[HOOK] isOperatingSystemAtLeastVersion(%ld.%ld.%ld)",
+              snprintf(buf, sizeof(buf), "[HOOK] isOperatingSystemAtLeastVersion(%ld.%ld.%ld) -> YES",
                        (long)version.majorVersion, (long)version.minorVersion, (long)version.patchVersion);
               vs_log(buf);
-              if (version.majorVersion < kSpoofMajor) return YES;
-              if (version.majorVersion > kSpoofMajor) return NO;
-              if (version.minorVersion < kSpoofMinor) return YES;
-              if (version.minorVersion > kSpoofMinor) return NO;
-              return version.patchVersion <= kSpoofPatch;
+              return YES;
           }
-
           static id (*orig_dictWithFile)(id, SEL, NSString *);
           static id spoof_dictWithFile(id self, SEL _cmd, NSString *path) {
               id result = orig_dictWithFile(self, _cmd, path);
@@ -80,89 +75,152 @@ jobs:
                   NSMutableDictionary *mut = [result mutableCopy];
                   mut[@"ProductVersion"] = kSpoofVersion;
                   mut[@"ProductBuildVersion"] = kSpoofBuild;
-                  return [result isKindOfClass:[NSMutableDictionary class]] ? mut : [mut copy];
+                  return mut;
               }
               return result;
           }
-
-          static id (*orig_dictWithURL)(id, SEL, NSURL *, NSError **);
-          static id spoof_dictWithURL(id self, SEL _cmd, NSURL *url, NSError **error) {
-              id result = orig_dictWithURL(self, _cmd, url, error);
-              if ([url isKindOfClass:[NSURL class]] &&
-                  [url.path isEqualToString:@"/System/Library/CoreServices/SystemVersion.plist"] &&
-                  [result isKindOfClass:[NSDictionary class]]) {
-                  vs_log("[HOOK] dictionaryWithContentsOfURL: SystemVersion.plist");
-                  NSMutableDictionary *mut = [result mutableCopy];
-                  mut[@"ProductVersion"] = kSpoofVersion;
-                  mut[@"ProductBuildVersion"] = kSpoofBuild;
-                  return [result isKindOfClass:[NSMutableDictionary class]] ? mut : [mut copy];
-              }
-              return result;
+          /* ---------- C hooks ---------- */
+          typedef struct { uint32_t platform; uint32_t version; } vs_build_version_t;
+          static bool (*orig_avc)(uint32_t, vs_build_version_t *);
+          static bool spoof_avc(uint32_t count, vs_build_version_t *versions) {
+              char buf[128];
+              snprintf(buf, sizeof(buf), "[HOOK] _availability_version_check(count=%u) -> true", count);
+              vs_log(buf);
+              return true;
           }
-
+          static int (*orig_sysctlbyname)(const char *, void *, size_t *, void *, size_t);
+          static int spoof_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
+              if (name) {
+                  const char *val = NULL;
+                  if (strcmp(name, "kern.osproductversion") == 0) val = "27.3";
+                  else if (strcmp(name, "kern.osversion") == 0) val = "24A94232";
+                  if (val) {
+                      char buf[128];
+                      snprintf(buf, sizeof(buf), "[HOOK] sysctlbyname(%s) -> %s", name, val);
+                      vs_log(buf);
+                      size_t need = strlen(val) + 1;
+                      if (!oldp) { if (oldlenp) *oldlenp = need; return 0; }
+                      if (!oldlenp || *oldlenp < need) { if (oldlenp) *oldlenp = need; errno = ENOMEM; return -1; }
+                      memcpy(oldp, val, need);
+                      *oldlenp = need;
+                      return 0;
+                  }
+              }
+              return orig_sysctlbyname(name, oldp, oldlenp, newp, newlen);
+          }
+          /* ---------- minimal rebinder (symbol pointer sections only) ---------- */
+          typedef struct { const char *name; void *replacement; } vs_rebinding;
+          static vs_rebinding gRebinds[2];
+          static int gRebindCount = 0;
+          static void vs_patch_section(const struct mach_header_64 *hdr, intptr_t slide,
+                                       const struct section_64 *sect, const char *segname,
+                                       struct nlist_64 *symtab, char *strtab, uint32_t *indirect) {
+              uint32_t type = sect->flags & SECTION_TYPE;
+              if (type != S_LAZY_SYMBOL_POINTERS && type != S_NON_LAZY_SYMBOL_POINTERS) return;
+              uint32_t *indirectIdx = indirect + sect->reserved1;
+              void **slots = (void **)((uintptr_t)slide + sect->addr);
+              size_t n = sect->size / sizeof(void *);
+              for (size_t i = 0; i < n; i++) {
+                  uint32_t si = indirectIdx[i];
+                  if (si == INDIRECT_SYMBOL_ABS || si == INDIRECT_SYMBOL_LOCAL ||
+                      si == (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) continue;
+                  const char *sym = strtab + symtab[si].n_un.n_strx;
+                  if (sym[0] != '_') continue;
+                  for (int r = 0; r < gRebindCount; r++) {
+                      if (strcmp(sym + 1, gRebinds[r].name) == 0) {
+                          void **slot = &slots[i];
+                          kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)slot, sizeof(void *),
+                                                        false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                          char buf[200];
+                          if (kr == KERN_SUCCESS) {
+                              *slot = gRebinds[r].replacement;
+                              vm_protect(mach_task_self(), (vm_address_t)slot, sizeof(void *),
+                                         false, VM_PROT_READ);
+                              snprintf(buf, sizeof(buf), "[REBIND] %s patched in %s", sym, segname);
+                          } else {
+                              snprintf(buf, sizeof(buf), "[REBIND] %s vm_protect failed kr=%d", sym, kr);
+                          }
+                          vs_log(buf);
+                      }
+                  }
+              }
+          }
+          static void vs_add_image(const struct mach_header *mh, intptr_t slide) {
+              if (!mh || mh->magic != MH_MAGIC_64) return;
+              Dl_info info;
+              if (!dladdr(mh, &info) || !info.dli_fname) return;
+              if (!strstr(info.dli_fname, ".app/")) return;
+              if (strstr(info.dli_fname, "VersionSpoof")) return;
+              const struct mach_header_64 *hdr = (const struct mach_header_64 *)mh;
+              const struct load_command *lc = (const struct load_command *)(hdr + 1);
+              const struct segment_command_64 *linkedit = NULL;
+              const struct symtab_command *symtabCmd = NULL;
+              const struct dysymtab_command *dysymCmd = NULL;
+              for (uint32_t i = 0; i < hdr->ncmds; i++) {
+                  if (lc->cmd == LC_SEGMENT_64) {
+                      const struct segment_command_64 *seg = (const void *)lc;
+                      if (strcmp(seg->segname, SEG_LINKEDIT) == 0) linkedit = seg;
+                  } else if (lc->cmd == LC_SYMTAB) symtabCmd = (const void *)lc;
+                  else if (lc->cmd == LC_DYSYMTAB) dysymCmd = (const void *)lc;
+                  lc = (const struct load_command *)((uintptr_t)lc + lc->cmdsize);
+              }
+              if (!linkedit || !symtabCmd || !dysymCmd) return;
+              uintptr_t base = (uintptr_t)slide + linkedit->vmaddr - linkedit->fileoff;
+              struct nlist_64 *symtab = (struct nlist_64 *)(base + symtabCmd->symoff);
+              char *strtab = (char *)(base + symtabCmd->stroff);
+              uint32_t *indirect = (uint32_t *)(base + dysymCmd->indirectsymoff);
+              lc = (const struct load_command *)(hdr + 1);
+              for (uint32_t i = 0; i < hdr->ncmds; i++) {
+                  if (lc->cmd == LC_SEGMENT_64) {
+                      const struct segment_command_64 *seg = (const void *)lc;
+                      if (strcmp(seg->segname, "__DATA") == 0 || strcmp(seg->segname, "__DATA_CONST") == 0) {
+                          const struct section_64 *sect = (const struct section_64 *)((uintptr_t)seg + sizeof(*seg));
+                          for (uint32_t j = 0; j < seg->nsects; j++)
+                              vs_patch_section(hdr, slide, &sect[j], seg->segname, symtab, strtab, indirect);
+                      }
+                  }
+                  lc = (const struct load_command *)((uintptr_t)lc + lc->cmdsize);
+              }
+          }
           __attribute__((constructor))
           static void initVersionSpoof(void) {
               @autoreleasepool {
                   NSArray<NSString *> *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
                   NSString *docs = dirs.firstObject;
                   if (docs.length > 0) {
-                      [[NSFileManager defaultManager] createDirectoryAtPath:docs
-                                                withIntermediateDirectories:YES
-                                                                 attributes:nil
-                                                                      error:nil];
-                      NSString *logFile = [docs stringByAppendingPathComponent:@"VersionSpoof_log.txt"];
-                      strlcpy(gLogPath, logFile.UTF8String, sizeof(gLogPath));
+                      [[NSFileManager defaultManager] createDirectoryAtPath:docs withIntermediateDirectories:YES attributes:nil error:nil];
+                      strlcpy(gLogPath, [docs stringByAppendingPathComponent:@"VersionSpoof_log.txt"].UTF8String, sizeof(gLogPath));
                   }
-
-                  vs_log("==== VersionSpoof v3 (no-fishhook) INIT ====");
-
-                  NSString *beforeVer = [NSProcessInfo processInfo].operatingSystemVersionString;
-                  if (beforeVer) {
-                      char buf[256];
-                      snprintf(buf, sizeof(buf), "[BEFORE] Real OS: %s", beforeVer.UTF8String);
-                      vs_log(buf);
-                  }
-
+                  vs_log("==== VersionSpoof v4 INIT (27.3) ====");
                   Method m1 = class_getInstanceMethod([UIDevice class], @selector(systemVersion));
                   if (m1) method_setImplementation(m1, (IMP)spoof_systemVersion);
-
-                  Class procCls = [NSProcessInfo class];
-                  Method m2 = class_getInstanceMethod(procCls, @selector(operatingSystemVersion));
+                  Class pc = [NSProcessInfo class];
+                  Method m2 = class_getInstanceMethod(pc, @selector(operatingSystemVersion));
                   if (m2) method_setImplementation(m2, (IMP)spoof_osVersion);
-
-                  Method m3 = class_getInstanceMethod(procCls, @selector(operatingSystemVersionString));
+                  Method m3 = class_getInstanceMethod(pc, @selector(operatingSystemVersionString));
                   if (m3) method_setImplementation(m3, (IMP)spoof_osVersionString);
-
-                  Method m4 = class_getInstanceMethod(procCls, @selector(isOperatingSystemAtLeastVersion:));
+                  Method m4 = class_getInstanceMethod(pc, @selector(isOperatingSystemAtLeastVersion:));
                   if (m4) method_setImplementation(m4, (IMP)spoof_isOSAtLeast);
-
                   Method m5 = class_getClassMethod([NSDictionary class], @selector(dictionaryWithContentsOfFile:));
                   if (m5) {
                       orig_dictWithFile = (id (*)(id, SEL, NSString *))method_getImplementation(m5);
                       method_setImplementation(m5, (IMP)spoof_dictWithFile);
                   }
-
-                  Method m6 = class_getClassMethod([NSDictionary class], @selector(dictionaryWithContentsOfURL:error:));
-                  if (m6) {
-                      orig_dictWithURL = (id (*)(id, SEL, NSURL *, NSError **))method_getImplementation(m6);
-                      method_setImplementation(m6, (IMP)spoof_dictWithURL);
-                  }
-
-                  char statusBuf[128];
-                  snprintf(statusBuf, sizeof(statusBuf), "[HOOKS] m1=%d m2=%d m3=%d m4=%d m5=%d m6=%d",
-                           m1 != NULL, m2 != NULL, m3 != NULL, m4 != NULL, m5 != NULL, m6 != NULL);
-                  vs_log(statusBuf);
-
-                  NSString *afterVer = [NSProcessInfo processInfo].operatingSystemVersionString;
-                  if (afterVer) {
-                      char buf[256];
-                      snprintf(buf, sizeof(buf), "[AFTER] Spoofed OS: %s", afterVer.UTF8String);
-                      vs_log(buf);
+                  vs_log("ObjC hooks installed");
+                  orig_avc = dlsym(RTLD_DEFAULT, "_availability_version_check");
+                  orig_sysctlbyname = dlsym(RTLD_DEFAULT, "sysctlbyname");
+                  gRebinds[0] = (vs_rebinding){ "_availability_version_check", (void *)spoof_avc };
+                  gRebinds[1] = (vs_rebinding){ "sysctlbyname", (void *)spoof_sysctlbyname };
+                  gRebindCount = 2;
+                  if (orig_avc && orig_sysctlbyname) {
+                      _dyld_register_func_for_add_image(vs_add_image);
+                      vs_log("C rebinder registered");
+                  } else {
+                      vs_log("dlsym of originals failed, C hooks skipped");
                   }
               }
           }
           EOF
-
           xcrun -sdk iphoneos clang \
             -arch arm64 \
             -miphoneos-version-min=15.0 \
@@ -173,11 +231,8 @@ jobs:
             -install_name @executable_path/VersionSpoof.dylib \
             VersionSpoof.m \
             -o VersionSpoof.dylib
-
-          file VersionSpoof.dylib
-
-      - name: Upload dylib
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: VersionSpoof-v3-dylib
+          name: VersionSpoof-v4
           path: VersionSpoof.dylib
