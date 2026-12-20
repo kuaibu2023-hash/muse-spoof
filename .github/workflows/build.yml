@@ -1,0 +1,172 @@
+name: Build VersionSpoof
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Create and Compile dylib
+        run: |
+          cat << 'EOF' > VersionSpoof.m
+          #import <Foundation/Foundation.h>
+          #import <UIKit/UIKit.h>
+          #import <objc/runtime.h>
+          #import <objc/message.h>
+          #import <dlfcn.h>
+          #import <string.h>
+          #import <errno.h>
+          #import <sys/sysctl.h>
+          #import <sys/utsname.h>
+
+          static NSString * const kSpoofVersion = @"27.1";
+          static NSString * const kSpoofBuild   = @"24A94232";
+          static NSString * const kSpoofDarwin  = @"26.1.0";
+          static const NSInteger kSpoofMajor    = 27;
+          static const NSInteger kSpoofMinor    = 1;
+          static const NSInteger kSpoofPatch    = 0;
+
+          #pragma mark - Objective-C layer
+
+          static NSString *spoof_systemVersion(id self, SEL _cmd) {
+              return kSpoofVersion;
+          }
+
+          static NSOperatingSystemVersion spoof_osVersion(id self, SEL _cmd) {
+              NSOperatingSystemVersion ver = { kSpoofMajor, kSpoofMinor, kSpoofPatch };
+              return ver;
+          }
+
+          static NSString *spoof_osVersionString(id self, SEL _cmd) {
+              return [NSString stringWithFormat:@"Version %@ (Build %@)", kSpoofVersion, kSpoofBuild];
+          }
+
+          static BOOL spoof_isOSAtLeast(id self, SEL _cmd, NSOperatingSystemVersion version) {
+              if (version.majorVersion < kSpoofMajor) return YES;
+              if (version.majorVersion > kSpoofMajor) return NO;
+              if (version.minorVersion < kSpoofMinor) return YES;
+              if (version.minorVersion > kSpoofMinor) return NO;
+              return version.patchVersion <= kSpoofPatch;
+          }
+
+          static id (*orig_dictWithFile)(id, SEL, NSString *);
+          static id spoof_dictWithFile(id self, SEL _cmd, NSString *path) {
+              id result = orig_dictWithFile ? orig_dictWithFile(self, _cmd, path) : nil;
+              if (result &&
+                  [path isEqualToString:@"/System/Library/CoreServices/SystemVersion.plist"] &&
+                  [result isKindOfClass:[NSDictionary class]]) {
+                  NSMutableDictionary *mutable = [result mutableCopy];
+                  mutable[@"ProductVersion"] = kSpoofVersion;
+                  mutable[@"ProductBuildVersion"] = kSpoofBuild;
+                  return [mutable copy];
+              }
+              return result;
+          }
+
+          #pragma mark - C layer (dyld interpose)
+
+          static int (*orig_sysctlbyname_fn)(const char *, void *, size_t *, void *, size_t);
+
+          static int spoof_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
+              if (name && (strcmp(name, "kern.osproductversion") == 0 || strcmp(name, "kern.osversion") == 0)) {
+                  const char *val = (strcmp(name, "kern.osversion") == 0) ? "24A94232" : "27.1";
+                  size_t need = strlen(val) + 1;
+                  if (oldp != NULL && oldlenp != NULL) {
+                      if (*oldlenp < need) {
+                          *oldlenp = need;
+                          return ENOMEM;
+                      }
+                      memcpy(oldp, val, need);
+                      *oldlenp = need;
+                  } else if (oldlenp != NULL) {
+                      *oldlenp = need;
+                  }
+                  return 0;
+              }
+              if (!orig_sysctlbyname_fn) {
+                  static dispatch_once_t once;
+                  dispatch_once(&once, ^{
+                      orig_sysctlbyname_fn = (int (*)(const char *, void *, size_t *, void *, size_t))dlsym(RTLD_NEXT, "sysctlbyname");
+                  });
+              }
+              if (!orig_sysctlbyname_fn) return -1;
+              return orig_sysctlbyname_fn(name, oldp, oldlenp, newp, newlen);
+          }
+
+          static int (*orig_uname_fn)(struct utsname *);
+
+          static int spoof_uname(struct utsname *buf) {
+              if (!orig_uname_fn) {
+                  static dispatch_once_t once;
+                  dispatch_once(&once, ^{
+                      orig_uname_fn = (int (*)(struct utsname *))dlsym(RTLD_NEXT, "uname");
+                  });
+              }
+              if (!orig_uname_fn) return -1;
+              int rc = orig_uname_fn(buf);
+              if (rc == 0 && buf != NULL && strcmp(buf->sysname, "Darwin") == 0) {
+                  strlcpy(buf->release, "26.1.0", sizeof(buf->release));
+              }
+              return rc;
+          }
+
+          #define DYLD_INTERPOSE(_replacement, _replacee) \
+              __attribute__((used)) static struct { \
+                  const void *replacement; \
+                  const void *replacee; \
+              } _interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = { \
+                  (const void *)(&_replacement), (const void *)(&_replacee) \
+              };
+
+          DYLD_INTERPOSE(spoof_sysctlbyname, sysctlbyname)
+          DYLD_INTERPOSE(spoof_uname, uname)
+
+          #pragma mark - Constructor
+
+          __attribute__((constructor))
+          static void initVersionSpoof(void) {
+              @autoreleasepool {
+                  Method m1 = class_getInstanceMethod([UIDevice class], @selector(systemVersion));
+                  if (m1) method_setImplementation(m1, (IMP)spoof_systemVersion);
+
+                  Class procInfoCls = [NSProcessInfo class];
+                  Method m2 = class_getInstanceMethod(procInfoCls, @selector(operatingSystemVersion));
+                  if (m2) method_setImplementation(m2, (IMP)spoof_osVersion);
+
+                  Method m3 = class_getInstanceMethod(procInfoCls, @selector(operatingSystemVersionString));
+                  if (m3) method_setImplementation(m3, (IMP)spoof_osVersionString);
+
+                  Method m4 = class_getInstanceMethod(procInfoCls, @selector(isOperatingSystemAtLeastVersion:));
+                  if (m4) method_setImplementation(m4, (IMP)spoof_isOSAtLeast);
+
+                  Method m5 = class_getClassMethod([NSDictionary class], @selector(dictionaryWithContentsOfFile:));
+                  if (m5) {
+                      orig_dictWithFile = (id (*)(id, SEL, NSString *))method_getImplementation(m5);
+                      if (orig_dictWithFile) {
+                          method_setImplementation(m5, (IMP)spoof_dictWithFile);
+                      }
+                  }
+              }
+          }
+          EOF
+
+          xcrun -sdk iphoneos clang \
+            -arch arm64 \
+            -miphoneos-version-min=15.0 \
+            -dynamiclib \
+            -fobjc-arc \
+            -framework Foundation \
+            -framework UIKit \
+            -install_name @rpath/VersionSpoof.dylib \
+            VersionSpoof.m \
+            -o VersionSpoof.dylib
+
+          file VersionSpoof.dylib
+
+      - name: Upload dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: VersionSpoof-dylib
+          path: VersionSpoof.dylib
