@@ -1,4 +1,4 @@
-name: Build VersionSpoof
+name: Build VersionSpoof v2
 
 on:
   push:
@@ -8,6 +8,12 @@ jobs:
   build:
     runs-on: macos-latest
     steps:
+      - name: Fetch fishhook
+        run: |
+          curl -fsSL -o fishhook.c https://raw.githubusercontent.com/facebook/fishhook/main/fishhook.c
+          curl -fsSL -o fishhook.h https://raw.githubusercontent.com/facebook/fishhook/main/fishhook.h
+          ls -la fishhook.c fishhook.h
+
       - name: Create and Compile dylib
         run: |
           cat << 'EOF' > VersionSpoof.m
@@ -17,12 +23,14 @@ jobs:
           #import <dlfcn.h>
           #import <string.h>
           #import <errno.h>
+          #import <stdbool.h>
+          #import <stdint.h>
           #import <sys/sysctl.h>
           #import <sys/utsname.h>
+          #import "fishhook.h"
           
           static NSString * const kSpoofVersion = @"27.1";
           static NSString * const kSpoofBuild   = @"24A94232";
-          static NSString * const kSpoofDarwin  = @"26.1.0";
           static const NSInteger kSpoofMajor    = 27;
           static const NSInteger kSpoofMinor    = 1;
           static const NSInteger kSpoofPatch    = 0;
@@ -187,7 +195,58 @@ jobs:
               return res;
           }
           
+          #pragma mark - MobileGestalt (fishhook, best effort)
+          
+          static CFStringRef (*orig_MGGetStringAnswer)(CFStringRef);
+          static CFStringRef spoof_MGGetStringAnswer(CFStringRef key) {
+              if (key != NULL) {
+                  if (CFEqual(key, CFSTR("ProductVersion"))) return CFSTR("27.1");
+                  if (CFEqual(key, CFSTR("ProductBuildVersion"))) return CFSTR("24A94232");
+                  if (CFEqual(key, CFSTR("BuildVersion"))) return CFSTR("24A94232");
+              }
+              return orig_MGGetStringAnswer ? orig_MGGetStringAnswer(key) : NULL;
+          }
+          
+          static CFTypeRef (*orig_MGCopyAnswer)(CFStringRef);
+          static CFTypeRef spoof_MGCopyAnswer(CFStringRef key) {
+              if (key != NULL) {
+                  if (CFEqual(key, CFSTR("ProductVersion"))) return CFRetain(CFSTR("27.1"));
+                  if (CFEqual(key, CFSTR("ProductBuildVersion"))) return CFRetain(CFSTR("24A94232"));
+                  if (CFEqual(key, CFSTR("BuildVersion"))) return CFRetain(CFSTR("24A94232"));
+              }
+              return orig_MGCopyAnswer ? orig_MGCopyAnswer(key) : NULL;
+          }
+          
           #pragma mark - C layer (dyld interpose)
+          
+          typedef struct {
+              uint32_t platform;
+              uint32_t version;
+          } spoof_avail_args_t;
+          
+          static bool (*orig_availability_version_check_fn)(int, const void *);
+          
+          static bool spoof_availability_version_check(int version, const void *argsPtr) {
+              if (version == 1 && argsPtr != NULL) {
+                  const spoof_avail_args_t *a = (const spoof_avail_args_t *)argsPtr;
+                  uint32_t major = (a->version >> 16) & 0xFF;
+                  uint32_t minor = (a->version >> 8) & 0xFF;
+                  uint32_t patch = a->version & 0xFF;
+                  if (major != (uint32_t)kSpoofMajor) return major < (uint32_t)kSpoofMajor;
+                  if (minor != (uint32_t)kSpoofMinor) return minor < (uint32_t)kSpoofMinor;
+                  return patch <= (uint32_t)kSpoofPatch;
+              }
+              if (!orig_availability_version_check_fn) {
+                  static dispatch_once_t once;
+                  dispatch_once(&once, ^{
+                      orig_availability_version_check_fn = (bool (*)(int, const void *))dlsym(RTLD_NEXT, "_availability_version_check");
+                  });
+              }
+              if (orig_availability_version_check_fn) return orig_availability_version_check_fn(version, argsPtr);
+              return false;
+          }
+          
+          extern bool _availability_version_check(int version, const void *args);
           
           static int copy_spoof_string(const char *val, void *oldp, size_t *oldlenp) {
               size_t need = strlen(val) + 1;
@@ -265,14 +324,15 @@ jobs:
                   (const void *)(&_replacement), (const void *)(&_replacee) \
               };
           
+          DYLD_INTERPOSE(spoof_availability_version_check, _availability_version_check)
           DYLD_INTERPOSE(spoof_sysctlbyname, sysctlbyname)
           DYLD_INTERPOSE(spoof_sysctl, sysctl)
           DYLD_INTERPOSE(spoof_uname, uname)
           
-          #pragma mark - Debug toast (proves dylib is loaded)
+          #pragma mark - Debug banner (proves dylib is loaded)
           
           #if ENABLE_DEBUG_TOAST
-          static void showSpoofToast(void) {
+          static void showSpoofBanner(void) {
               UIApplication *app = [UIApplication sharedApplication];
               if (!app) return;
               UIWindow *win = nil;
@@ -282,17 +342,17 @@ jobs:
               }
               if (!win) win = wins.firstObject;
               if (!win) return;
-              UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 300, 34)];
-              label.text = @"VersionSpoof 27.1 active";
+              UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 330, 34)];
+              label.text = @"VersionSpoof v2 已生效 (iOS 27.1)";
               label.textAlignment = NSTextAlignmentCenter;
               label.font = [UIFont boldSystemFontOfSize:14.0];
               label.textColor = [UIColor whiteColor];
-              label.backgroundColor = [UIColor colorWithRed:0.0 green:0.55 blue:0.25 alpha:0.92];
+              label.backgroundColor = [UIColor colorWithRed:0.0 green:0.6 blue:0.28 alpha:0.95];
               label.userInteractionEnabled = NO;
-              label.center = CGPointMake(win.bounds.size.width / 2.0, 96.0);
+              label.center = CGPointMake(win.bounds.size.width / 2.0, 72.0);
               label.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
               [win addSubview:label];
-              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                   [label removeFromSuperview];
               });
           }
@@ -333,9 +393,15 @@ jobs:
           
                   HOOK_CLASS_METHOD([NSPropertyListSerialization class], @selector(propertyListWithData:options:format:error:), spoof_plistWithData, orig_plistWithData);
           
+                  struct rebinding mgRebindings[] = {
+                      {"MGGetStringAnswer", (void *)spoof_MGGetStringAnswer, (void **)&orig_MGGetStringAnswer},
+                      {"MGCopyAnswer", (void *)spoof_MGCopyAnswer, (void **)&orig_MGCopyAnswer},
+                  };
+                  rebind_symbols(mgRebindings, sizeof(mgRebindings) / sizeof(mgRebindings[0]));
+          
           #if ENABLE_DEBUG_TOAST
-                  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                      showSpoofToast();
+                  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                      showSpoofBanner();
                   });
           #endif
               }
@@ -350,7 +416,7 @@ jobs:
             -framework Foundation \
             -framework UIKit \
             -install_name @rpath/VersionSpoof.dylib \
-            VersionSpoof.m \
+            VersionSpoof.m fishhook.c \
             -o VersionSpoof.dylib
 
           file VersionSpoof.dylib
@@ -358,5 +424,5 @@ jobs:
       - name: Upload dylib
         uses: actions/upload-artifact@v4
         with:
-          name: VersionSpoof-dylib
+          name: VersionSpoof-v2-dylib
           path: VersionSpoof.dylib
