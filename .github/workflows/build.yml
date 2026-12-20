@@ -23,6 +23,8 @@ jobs:
           #import <mach-o/nlist.h>
           #import <mach-o/getsect.h>
           #import <sys/sysctl.h>
+          #import <signal.h>
+          #import <execinfo.h>
           static NSString * const kSpoofVersion = @"27.3";
           static NSString * const kSpoofBuild   = @"24A94232";
           #define SPOOF_MAJOR 27
@@ -34,7 +36,7 @@ jobs:
           static void vs_log(const char *msg) {
               if (!msg || gLogPath[0] == '\0') return;
               os_unfair_lock_lock(&gLogLock);
-              if (gLogCount < 300) {
+              if (gLogCount < 600) {
                   FILE *fp = fopen(gLogPath, "a");
                   if (fp) {
                       fprintf(fp, "[%ld] %s\n", (long)time(NULL), msg);
@@ -90,6 +92,7 @@ jobs:
           }
           static int (*orig_sysctlbyname)(const char *, void *, size_t *, void *, size_t);
           static int spoof_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
+              if (name) { char b[160]; snprintf(b, sizeof(b), "[SYSCTL] %s", name); vs_log(b); }
               if (name) {
                   const char *val = NULL;
                   if (strcmp(name, "kern.osproductversion") == 0) val = "27.3";
@@ -182,6 +185,23 @@ jobs:
                   lc = (const struct load_command *)((uintptr_t)lc + lc->cmdsize);
               }
           }
+          static void vs_crash_handler(int sig) {
+              char buf[64];
+              snprintf(buf, sizeof(buf), "[CRASH] signal %d", sig);
+              vs_log(buf);
+              void *frames[40];
+              int n = backtrace(frames, 40);
+              char **syms = backtrace_symbols(frames, n);
+              for (int i = 0; i < n; i++) vs_log(syms[i]);
+              signal(sig, SIG_DFL);
+              raise(sig);
+          }
+          static void vs_exc_handler(NSException *e) {
+              vs_log("[EXCEPTION]");
+              vs_log(e.name.UTF8String);
+              vs_log(e.reason.UTF8String ?: "");
+              for (NSString *s in e.callStackSymbols) vs_log(s.UTF8String);
+          }
           __attribute__((constructor))
           static void initVersionSpoof(void) {
               @autoreleasepool {
@@ -192,6 +212,12 @@ jobs:
                       strlcpy(gLogPath, [docs stringByAppendingPathComponent:@"VersionSpoof_log.txt"].UTF8String, sizeof(gLogPath));
                   }
                   vs_log("==== VersionSpoof v4 INIT (27.3) ====");
+                  NSSetUncaughtExceptionHandler(vs_exc_handler);
+                  signal(SIGSEGV, vs_crash_handler);
+                  signal(SIGABRT, vs_crash_handler);
+                  signal(SIGBUS,  vs_crash_handler);
+                  signal(SIGILL,  vs_crash_handler);
+                  signal(SIGTRAP, vs_crash_handler);
                   Method m1 = class_getInstanceMethod([UIDevice class], @selector(systemVersion));
                   if (m1) method_setImplementation(m1, (IMP)spoof_systemVersion);
                   Class pc = [NSProcessInfo class];
